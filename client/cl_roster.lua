@@ -1,28 +1,37 @@
 local config = XTPrison.load 'configs.client'
 local rosterZone
+local classic = {
+    registerContext = function(...) return pr_lib.RegisterContext(...) end,
+    showContext = function(...) return pr_lib.ShowContext(...) end,
+    inputDialog = function(...) return pr_lib.InputDialog(...) end,
+    alertDialog = function(...) return pr_lib.AlertDialog(...) end,
+}
+
 
 -- Unjail Player --
-local function unjailConfirmation(info)
-    local confirmation = pr_lib.AlertDialog({
+local function notify(ui, title, description)
+    if ui.notify and ui.notify(description and (title .. ' · ' .. description) or title, 'success') then return end
+    pr_lib.Notify({ title = title, description = description, type = 'success' })
+end
+
+local function unjailConfirmation(info, ui)
+    local confirmation = ui.alertDialog({
         header = ('Unjail %s?'):format(info.name),
         content = ('Are you sure you want to unjail **%s**?  \nThey still have **%s Months** left.'):format(info.name, info.jailTime),
         centered = true,
         cancel = true,
-    }) if confirmation == 'cancel' then return end
+    }) if confirmation ~= 'confirm' then return end
 
     local unjailed = pr_lib.callback.await('xt-prison:server:unjailPlayerByRoster', false, info.source)
     if unjailed then
-        pr_lib.Notify({
-            title = ('%s was released!'):format(info.name),
-            type = 'success'
-        })
+        notify(ui, ('%s foi solto.'):format(info.name))
     end
 end
 
 -- Change Player's Jail Time --
-local function changeJailTime(info)
+local function changeJailTime(info, ui)
     local rules = XTPrison.settings and XTPrison.settings.sentence or {}
-    local newTime = pr_lib.InputDialog(('Change Jail Time: %s'):format(info.name), {
+    local newTime = ui.inputDialog(('Change Jail Time: %s'):format(info.name), {
         { type = 'number', label = 'Novo tempo', description = ('Restante: %s minutos'):format(info.jailTime), icon = 'hashtag', default = 1, min = 1, max = tonumber(rules.maxAmount) or 9999, required = true },
         { type = 'select', label = 'Unidade', default = rules.defaultUnit or 'minutes', required = true, options = {
             { label = 'Minutos', value = 'minutes' },
@@ -38,39 +47,34 @@ local function changeJailTime(info)
     local sentence = { amount = tonumber(newTime[1]), unit = newTime[2], clock = newTime[3] }
     local setTime = pr_lib.callback.await('xt-prison:server:changePlayerJailTimeByRoster', false, info.source, sentence)
     if setTime then
-        pr_lib.Notify({
-            title = ('Changed %s\'s Jail Time!'):format(info.name),
-            description = ('Nova pena: %s %s (%s)'):format(newTime[1], newTime[2], newTime[3] == 'game' and 'tempo do jogo' or 'vida real'),
-            type = 'success'
-        })
+        notify(ui, ('Pena de %s alterada.'):format(info.name),
+            ('Nova pena: %s %s (%s)'):format(newTime[1], newTime[2], newTime[3] == 'game' and 'tempo do jogo' or 'vida real'))
     end
 end
 
-local function rosterActionMenu(info)
+local function rosterActionMenu(info, ui, rosterId, refresh)
     local actions = {
         {
             title = 'Change Jail Time',
             icon = 'fas fa-hourglass',
             onSelect = function()
-                changeJailTime(info)
+                changeJailTime(info, ui)
+                if refresh then refresh() end
             end
         },
         {
             title = 'Unjail',
             icon = 'fas fa-lock-open',
             onSelect = function()
-                unjailConfirmation(info)
+                unjailConfirmation(info, ui)
+                if refresh then refresh() end
             end
         }
     }
 
-    pr_lib.RegisterContext({
-        id = 'prisoners_roster_actions',
-        title = info.name,
-        menu = 'prisoners_roster',
-        options = actions
-    })
-    pr_lib.ShowContext('prisoners_roster_actions')
+    local id = rosterId .. '_actions'
+    ui.registerContext({ id = id, title = info.name, menu = rosterId, options = actions })
+    ui.showContext(id)
 end
 
 local function openPublicRoster()
@@ -123,8 +127,8 @@ local function removeRosterZone()
 end
 
 -- Open Prisoners Manageable Roster as Cop --
-RegisterNetEvent('xt-prison:client:openPrivateJailRoster', function(jailRoster)
-    if GetInvokingResource() then return end
+local function privateRoster(jailRoster, ui, rosterId, parent, refresh)
+    if type(jailRoster) ~= 'table' then return end
 
     if not jailRoster[1] then
         jailRoster = {
@@ -136,17 +140,24 @@ RegisterNetEvent('xt-prison:client:openPrivateJailRoster', function(jailRoster)
     else
         for x = 1, #jailRoster do
             jailRoster[x].onSelect = function()
-                rosterActionMenu(jailRoster[x].private)
+                rosterActionMenu(jailRoster[x].private, ui, rosterId, refresh)
             end
         end
     end
 
-    pr_lib.RegisterContext({
-        id = 'prisoners_roster',
-        title = 'Jail Roster',
-        options = jailRoster
-    })
-    pr_lib.ShowContext('prisoners_roster')
+    ui.registerContext({ id = rosterId, title = 'Presos', menu = parent, options = jailRoster })
+    ui.showContext(rosterId)
+end
+
+function XTPrison.openHostedRoster(ui)
+    local roster = pr_lib.callback.await('xt-prison:server:getPrivateJailRoster', 15000)
+    privateRoster(roster, ui, 'xt_prison_private_roster', 'xt_prison_settings', function()
+        XTPrison.openHostedRoster(ui)
+    end)
+end
+
+RegisterNetEvent('xt-prison:client:openPrivateJailRoster', function(roster)
+    if source == 65535 then privateRoster(roster, classic, 'prisoners_roster') end
 end)
 
 AddEventHandler('onResourceStart', function(resource)

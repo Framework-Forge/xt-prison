@@ -22,12 +22,13 @@ end
 function XTPrison.captureDoor(callback)
     if active then return false end
     local laser=pr_lib.devlaser or pr_lib.devLaser
-    if not laser or not laser.start then return false end
+    if not laser or not laser.start or laser.isActive() then return false end
     active=true
     pr_lib.ShowTextUI('[ENTER] Capturar porta fechada | [BACKSPACE] Cancelar')
-    laser.start({distance=30,flags=-1,onStop=function()
+    local started = laser.start({distance=30,flags=-1,onStop=function()
         if active then active=false;pr_lib.HideTextUI();callback(nil) end
     end})
+    if not started then cleanup(); pr_lib.HideTextUI(); return false end
     CreateThread(function()
         while active do
             Wait(0)

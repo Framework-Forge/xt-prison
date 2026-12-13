@@ -303,10 +303,15 @@ pr_lib.callback.register('xt-prison:server:saveSettings', function(source, raw)
     return { ok = true, settings = clone(settings) }
 end)
 
+local function canOpenSettings(source)
+    return source > 0 and allowed(source)
+end
+
 pr_lib.addCommand('prisonconfig', {
     help = 'Abre a configuração administrativa do XT Prison',
     params = {},
-    restricted = false,
+    access = 'admin', ace = 'command.prisonconfig',
+    canAccess = canOpenSettings, suggestionAccess = canOpenSettings,
 }, function(source)
     if source <= 0 then return end
     if not allowed(source) then
@@ -327,4 +332,8 @@ end)
 CreateThread(function()
     while not ready do Wait(250) end
     XTPrison.log('info', 'Configurações dinâmicas carregadas.')
+end)
+
+exports('CanOpenForgeBossPanel', function(source)
+    return GetInvokingResource() == 'forge-boss' and (canOpenSettings(tonumber(source) or 0))
 end)

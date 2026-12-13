@@ -6,6 +6,59 @@ local allowed = false
 local laserActive = false
 local adminParentMenu
 local adminParentResource
+local openAdminMenu
+
+local bossContext
+local classic = {
+    registerContext = function(...) return pr_lib.RegisterContext(...) end,
+    showContext = function(...) return pr_lib.ShowContext(...) end,
+    inputDialog = function(...) return pr_lib.InputDialog(...) end,
+    alertDialog = function(...) return pr_lib.AlertDialog(...) end,
+}
+local ui = setmetatable({}, { __index = function(_, key)
+    return bossContext and bossContext.active() and bossContext[key] or classic[key]
+end })
+
+exports('ForgeBossAdminContext', function(packet, publish)
+    if GetInvokingResource() ~= 'forge-boss' then return { error = 'no_permission' } end
+    if not bossContext then
+        local create = pr_lib.load('@forge-boss/context_adapter', nil, true)
+        bossContext = create('xt_prison', function() openAdminMenu() end, '_')
+    end
+    return bossContext.handle(packet, publish)
+end)
+
+-- Keep focus in the game until callback-based editors finish.
+local function worldTool(start, finish)
+    if not bossContext or not bossContext.active() then return start(finish) end
+    local token = bossContext.session()
+    local result = bossContext.world(function()
+        local pending = promise.new()
+        local started = start(function(...) pending:resolve(table.pack(...)) end)
+        if not started then return false end
+        return Citizen.Await(pending)
+    end)
+    if result == false or not token or token ~= bossContext.session() then return false end
+    if not result then return false end
+    finish(table.unpack(result, 1, result.n))
+    return true
+end
+
+local function zoneTool(tool, options, finish)
+    return worldTool(function(done) return tool(options, done) end, finish)
+end
+
+local function captureDoors(double, finish)
+    return worldTool(function(done)
+        return XTPrison.captureDoor(function(first)
+            if not double or not first then return done(first) end
+            SetTimeout(300, function()
+                if not XTPrison.captureDoor(function(second) done(first, second) end) then done(nil) end
+            end)
+        end)
+    end, finish)
+end
+
 
 local openMainMenu
 local openLocationsMenu
@@ -25,6 +78,7 @@ local function activeEscape()
 end
 
 local function notify(description, kind)
+    if bossContext and bossContext.active() and bossContext.notify(description, kind) then return end
     pr_lib.Notify({
         title = 'XT Prison',
         description = description,
@@ -149,26 +203,27 @@ local function save(reopen)
     end
     apply(response.settings)
     notify('Configuração salva e publicada para todos os jogadores.', 'success')
-    if reopen then SetTimeout(150, reopen) end
+    if not reopen then return end
+    if bossContext and bossContext.active() then reopen() else SetTimeout(150, reopen) end
 end
 
 local function register(menu)
-    pr_lib.RegisterContext(menu)
-    pr_lib.ShowContext(menu.id)
+    ui.registerContext(menu)
+    ui.showContext(menu.id)
 end
 
-local function captureLaser(callback, cancel)
+local function startLaser(callback, cancel)
     local devlaser = pr_lib.devlaser or pr_lib.devLaser or (pr_lib.fivem and (pr_lib.fivem.devlaser or pr_lib.fivem.devLaser))
     if not devlaser or not devlaser.start or not devlaser.getTarget then
         notify('A ferramenta Draw Laser do PR Bridge não está disponível.', 'error')
         if cancel then cancel() end
-        return
+        return false
     end
-    if laserActive then return end
+    if laserActive or devlaser.isActive() then return false end
 
     laserActive = true
     pr_lib.ShowTextUI('[ENTER] Selecionar ponto  |  [BACKSPACE] Cancelar')
-    devlaser.start({
+    local started = devlaser.start({
         distance = 1000.0,
         flags = -1,
         onStop = function()
@@ -179,6 +234,11 @@ local function captureLaser(callback, cancel)
         end
     })
 
+    if not started then
+        laserActive = false
+        pr_lib.HideTextUI()
+        return false
+    end
     CreateThread(function()
         while laserActive and devlaser.isActive and devlaser.isActive() do
             Wait(0)
@@ -201,11 +261,21 @@ local function captureLaser(callback, cancel)
             end
         end
     end)
+    return true
+end
+
+local function captureLaser(callback, cancel)
+    local started = worldTool(function(done)
+        return startLaser(done, function() done(nil) end)
+    end, function(result)
+        if result then callback(result) elseif cancel then cancel() end
+    end)
+    if not started and cancel then cancel() end
 end
 
 local function editGeneral()
     local value = settings.general
-    local result = pr_lib.InputDialog('Configurações gerais', {
+    local result = ui.inputDialog('Configurações gerais', {
         { type = 'checkbox', label = 'Exibir zonas de depuração', checked = value.debugPoly },
         { type = 'checkbox', label = 'Remover emprego ao prender', checked = value.removeJob },
         { type = 'checkbox', label = 'Aplicar uniforme da prisão', checked = value.enableOutfits },
@@ -223,7 +293,7 @@ end
 
 local function editSentence()
     local value = settings.sentence
-    local result = pr_lib.InputDialog('Regras de tempo de prisão', {
+    local result = ui.inputDialog('Regras de tempo de prisão', {
         { type = 'select', label = 'Unidade padrão', default = value.defaultUnit, required = true, options = {
             { label = 'Minutos', value = 'minutes' },
             { label = 'Horas', value = 'hours' },
@@ -246,7 +316,7 @@ end
 
 local function editBreakout()
     local value = settings.prisonBreak
-    local result = pr_lib.InputDialog('Configuração da fuga', {
+    local result = ui.inputDialog('Configuração da fuga', {
         { type = 'number', label = 'Duração do hack (segundos)', default = value.hackLength, min = 1, required = true },
         { type = 'number', label = 'Cooldown dos terminais (minutos)', default = value.terminalCooldown, min = 0, required = true },
         { type = 'number', label = 'Policiais mínimos', default = value.minimumPolice, min = 0, required = true },
@@ -306,7 +376,7 @@ end
 
 local function editCheckout()
     local value = settings.locations.checkout
-    local result = pr_lib.InputDialog('Área de checkout', {
+    local result = ui.inputDialog('Área de checkout', {
         { type = 'number', label = 'Largura (X)', default = value.size.x, min = 0.1, required = true },
         { type = 'number', label = 'Comprimento (Y)', default = value.size.y, min = 0.1, required = true },
         { type = 'number', label = 'Altura (Z)', default = value.size.z, min = 0.1, required = true },
@@ -320,7 +390,7 @@ end
 
 local function editRoster()
     local value = settings.locations.roster
-    local result = pr_lib.InputDialog('Área do roster', {
+    local result = ui.inputDialog('Área do roster', {
         { type = 'number', label = 'Raio', default = value.radius, min = 0.1, max = 25, required = true },
     })
     if not result then return openLocationsMenu() end
@@ -336,17 +406,15 @@ local function placeNpc(key, parent, index)
         return openNpcMenu()
     end
     notify('Posicione o NPC e pressione ENTER para salvar.', 'inform')
-    local started = tools.placePed(npc.model, 1, function(result)
+    local started = worldTool(function(done)
+        return tools.placePed(npc.model, 1, done, { freezePlayer = true, moveSpeed = 0.6, preview = true })
+    end, function(result)
         if not result then return openNpcMenu() end
         local coords = result.coords or result.position or result
         npc.coords = plain(coords, true)
         npc.coords.w = tonumber(result.heading or result.w or (result.rotation and result.rotation.z) or npc.coords.w) or 0.0
         save(openNpcMenu)
-    end, {
-        freezePlayer = true,
-        moveSpeed = 0.6,
-        preview = true
-    })
+    end)
     if not started then
         notify('Já existe uma ferramenta de posicionamento ativa.', 'error')
         openNpcMenu()
@@ -355,7 +423,7 @@ end
 
 local function editNpc(key, title, index)
     local npc = index and settings.npcs[key][index] or settings.locations[key]
-    local result = pr_lib.InputDialog(title, {
+    local result = ui.inputDialog(title, {
         { type = 'input', label = 'Modelo do NPC', default = npc.model, required = true },
         { type = 'input', label = 'Cenário', default = npc.scenario },
         { type = 'number', label = 'Duração da interação (segundos)', default = npc.duration, min = 1, max = 300, required = true },
@@ -412,7 +480,7 @@ end
 
 local function editSpawn(index)
     local spawn = settings.locations.spawns[index]
-    local result = pr_lib.InputDialog(('Ponto de entrada #%s'):format(index), {
+    local result = ui.inputDialog(('Ponto de entrada #%s'):format(index), {
         { type = 'input', label = 'Emote ao entrar', default = spawn.emote },
     })
     if not result then return openSpawnsMenu() end
@@ -471,7 +539,7 @@ local function editHack(index)
     local zone = settings.locations.hacks[index]
     local choices={}
     for _,gate in ipairs(activeEscape().doors) do choices[#choices+1]={label=gate,value=gate} end
-    local result = pr_lib.InputDialog(('Terminal #%s'):format(index), {
+    local result = ui.inputDialog(('Terminal #%s'):format(index), {
         { type = 'multi-select', label = 'Portas que este terminal destranca', default = zone.gates, options=choices, required = true },
         { type = 'number', label = 'Raio', default = zone.radius, min = 0.1, max = 25, required = true },
         { type = 'input', label = 'Item necessário (vazio = nenhum)', default = zone.item or 'trojan_usb' },
@@ -500,7 +568,7 @@ local function drawHackSphere(index)
         notify('O editor de SphereZone do PR Bridge não está disponível.', 'error')
         return openHacksMenu()
     end
-    local started = tools.drawSphereZone3D({ radius = zone.radius, maxRadius = 25.0 }, function(result)
+    local started = zoneTool(tools.drawSphereZone3D, { radius = zone.radius, maxRadius = 25.0 }, function(result)
         if not result then return openHacksMenu() end
         zone.coords = plain(result.coords or result.center or result)
         zone.radius = tonumber(result.radius) or zone.radius
@@ -514,7 +582,7 @@ local function drawHackPoly(index)
     local zone=settings.locations.hacks[index]
     local tools=pr_lib.devtools
     if not tools or not tools.drawPolyzone3D then return notify('Editor PolyZone indisponível.','error') end
-    tools.drawPolyzone3D({freezePlayer=true,minPoints=3,wallHeight=zone.thickness or 3,minimumHeight=0.1},function(points,bounds)
+    zoneTool(tools.drawPolyzone3D, {freezePlayer=true,minPoints=3,wallHeight=zone.thickness or 3,minimumHeight=0.1},function(points,bounds)
         if not points then return openHacksMenu() end
         zone.shape='poly'; zone.points={}
         local x,y=0,0
@@ -528,7 +596,7 @@ end
 
 local function positionHackPed(index)
     local zone=settings.locations.hacks[index]
-    local started=XTPrison.placeHackGizmo(zone,function(result)
+    local started=zoneTool(XTPrison.placeHackGizmo,zone,function(result)
         if not result then return openHacksMenu() end
         zone.animation=plain(result,true)
         save(openHacksMenu)
@@ -550,10 +618,7 @@ local function captureHackDoor(index,double)
         settings.doors[zone.gate]=double and {doors={first,second},maxDistance=2.5,auto=true} or first
         save(openHacksMenu)
     end
-    XTPrison.captureDoor(function(first)
-        if double and first then SetTimeout(300,function() XTPrison.captureDoor(function(second) finish(first,second) end) end)
-        else finish(first) end
-    end)
+    if not captureDoors(double, finish) then finish(nil) end
 end
 
 local function hackActions(index)
@@ -615,7 +680,7 @@ local function drawBoundary(shape)
     if not tools then return notify('As ferramentas 3D do PR Bridge não estão disponíveis.', 'error') end
 
     if shape == 'poly' then
-        local started = tools.drawPolyzone3D({
+        local started = zoneTool(tools.drawPolyzone3D, {
             freezePlayer = true,
             minPoints = 3,
             wallHeight = boundary.thickness or 20.0,
@@ -636,7 +701,7 @@ local function drawBoundary(shape)
         end)
         if not started then notify('Já existe um editor 3D ativo.', 'error'); openBoundaryMenu() end
     else
-        local started = tools.drawSphereZone3D({ radius = boundary.radius, maxRadius = 2000.0 }, function(result)
+        local started = zoneTool(tools.drawSphereZone3D, { radius = boundary.radius, maxRadius = 2000.0 }, function(result)
             if not result then return openBoundaryMenu() end
             boundary.shape = 'sphere'
             boundary.center = plain(result.coords or result.center or result)
@@ -755,7 +820,7 @@ openAlarmsMenu=function()
             register({id='xt_prison_alarm_'..index,title='Alarme #'..index,menu='xt_prison_alarms',options={
                 {title='Posicionar ponto',onSelect=function() pointMenu('xt_prison_alarm_pos','Alarme',alarm.coords,false,function(value) alarm.coords=value end,'xt_prison_alarms') end},
                 {title='Nome, interior e prop',onSelect=function()
-                    local result=pr_lib.InputDialog('Alarme GTA',{
+                    local result=ui.inputDialog('Alarme GTA',{
                         {type='input',label='Interior',default=alarm.interior,required=true},
                         {type='input',label='Interior prop',default=alarm.prop,required=true},
                         {type='input',label='Nome nativo do alarme',default=alarm.name,required=true}
@@ -777,7 +842,7 @@ openEscapeMenu=function()
         {title='Locais de fuga e hacks Glitch',description='Adicionar vários pontos; escolher hack, item, porta e animação com gizmo.',icon='laptop',onSelect=openHacksMenu},
         {title='Regras gerais da fuga',description='Duração do hack, cooldown, consumo de item e policiais mínimos.',icon='sliders',onSelect=editBreakout},
         {title='Regras do alarme desta fuga',icon='bell',onSelect=function()
-            local result=pr_lib.InputDialog('Alarme — '..escape.name,{
+            local result=ui.inputDialog('Alarme — '..escape.name,{
                 {type='number',label='Duração (minutos)',default=escape.alarmLength,min=0,max=1440,required=true},
                 {type='number',label='Acionar ao falhar (%)',default=escape.alarmFailChance,min=0,max=100,required=true},
                 {type='number',label='Acionar ao concluir (%)',default=escape.alarmSuccessChance,min=0,max=100,required=true}
@@ -792,11 +857,11 @@ openEscapeMenu=function()
             register({id='xt_prison_door_status',title='Trancas — '..escape.name,menu='xt_prison_escape',options=options})
         end},
         {title='Renomear fuga',onSelect=function()
-            local result=pr_lib.InputDialog('Nome da fuga',{{type='input',label='Nome',default=escape.name,required=true}})
+            local result=ui.inputDialog('Nome da fuga',{{type='input',label='Nome',default=escape.name,required=true}})
             if result then escape.name=result[1];save(openEscapeMenu) else openEscapeMenu() end
         end},
         {title='Excluir ambiente de fuga',icon='trash',onSelect=function()
-            if pr_lib.AlertDialog({header='Excluir '..escape.name..'?',content='Remove os terminais e alarmes desta fuga. As trancas permanecem cadastradas e fechadas.',cancel=true})~='confirm' then return openEscapeMenu() end
+            if ui.alertDialog({header='Excluir '..escape.name..'?',content='Remove os terminais e alarmes desta fuga. As trancas permanecem cadastradas e fechadas.',cancel=true})~='confirm' then return openEscapeMenu() end
             for i=#settings.locations.hacks,1,-1 do if settings.locations.hacks[i].escapeId==escape.id then table.remove(settings.locations.hacks,i) end end
             for i,v in ipairs(settings.escapes) do if v.id==escape.id then table.remove(settings.escapes,i);break end end
             activeEscapeId=nil;save(openBreakoutMenu)
@@ -808,7 +873,7 @@ openEscapeDoors=function()
     local escape=activeEscape()
     if not escape then return openBreakoutMenu() end
     local function capture(double)
-        local result=pr_lib.InputDialog('Cadastrar porta',{{type='input',label='Nome da porta',required=true}})
+        local result=ui.inputDialog('Cadastrar porta',{{type='input',label='Nome da porta',required=true}})
         if not result then return openEscapeDoors() end
         local gate=('xt-prison:%s:%s'):format(escape.id,result[1]):sub(1,100)
         local function finish(first,second)
@@ -821,10 +886,7 @@ openEscapeDoors=function()
             if not found then escape.doors[#escape.doors+1]=gate end
             save(openEscapeDoors)
         end
-        XTPrison.captureDoor(function(first)
-            if double and first then SetTimeout(300,function() XTPrison.captureDoor(function(second) finish(first,second) end) end)
-            else finish(first) end
-        end)
+        if not captureDoors(double, finish) then finish(nil) end
     end
     local options={
         {title='Cadastrar porta simples',onSelect=function() capture(false) end},
@@ -834,7 +896,7 @@ openEscapeDoors=function()
             local choices={};local used={}
             for _,other in ipairs(settings.escapes) do for _,name in ipairs(other.doors) do used[name]=true end end
             for _,door in ipairs(type(catalog)=='table' and catalog or {}) do if not used[door.name] then choices[#choices+1]={value=door.name,label=door.name..' (#'..door.id..')'} end end
-            local result=pr_lib.InputDialog('Selecionar tranca',{{type='select',label='Porta',options=choices,required=true}})
+            local result=ui.inputDialog('Selecionar tranca',{{type='select',label='Porta',options=choices,required=true}})
             if result then escape.doors[#escape.doors+1]=result[1];save(openEscapeDoors) else openEscapeDoors() end
         end}
     }
@@ -844,7 +906,7 @@ end
 
 openBreakoutMenu=function()
     local options={{title='Criar ambiente de fuga',icon='plus',onSelect=function()
-        local result=pr_lib.InputDialog('Nova fuga',{{type='input',label='Nome da fuga',required=true}})
+        local result=ui.inputDialog('Nova fuga',{{type='input',label='Nome da fuga',required=true}})
         if not result then return openBreakoutMenu() end
         local id;local serial=settings.nextEscapeId or 1
         repeat id='escape_'..serial;serial=serial+1;local found=false
@@ -878,6 +940,8 @@ openMainMenu = function()
         menu = adminParentMenu,
         menuResource = adminParentResource,
         options = {
+            { title = 'Presos', description = 'Consulte os presos, ajuste penas e libere jogadores.',
+                icon = 'list', onSelect = function() XTPrison.openHostedRoster(ui) end },
             { title = 'Regras da pena', description = 'Minutos, horas, dias, vida real ou tempo do jogo.', icon = 'hourglass-split', onSelect = editSentence },
             { title = 'Configurações gerais', description = 'Emprego, uniforme, debug e comando.', icon = 'sliders', onSelect = editGeneral },
             { title = 'Locais e zonas', description = 'Draw Laser, SphereZone, PolyZone e teleporte.', icon = 'geo-alt-fill', onSelect = openLocationsMenu },
@@ -885,7 +949,7 @@ openMainMenu = function()
             { title = 'Fuga da prisão', description = 'Locais, hacks Glitch, portas, animações e alarmes.', icon = 'shield-lock', onSelect = function() openBreakoutMenu() end },
             { title = 'Aviso ao entrar na prisão', icon = 'chat', onSelect = function()
                 local v=settings.entryAlert
-                local result=pr_lib.InputDialog('Aviso de entrada',{
+                local result=ui.inputDialog('Aviso de entrada',{
                     {type='checkbox',label='Ativar aviso',checked=v.enable},
                     {type='input',label='Título',default=v.header},
                     {type='textarea',label='Mensagem',default=v.content}
@@ -897,7 +961,7 @@ openMainMenu = function()
     })
 end
 
-local function openAdminMenu(parentMenu, parentResource)
+openAdminMenu = function(parentMenu, parentResource)
     adminParentMenu = type(parentMenu) == 'string' and parentMenu ~= '' and parentMenu or nil
     adminParentResource = type(parentResource) == 'string' and parentResource ~= '' and parentResource or nil
 
@@ -913,9 +977,14 @@ local function openAdminMenu(parentMenu, parentResource)
 end
 
 RegisterNetEvent('xt-prison:client:settingsUpdated', apply)
-RegisterNetEvent('xt-prison:client:openSettings', openAdminMenu)
+RegisterNetEvent('xt-prison:client:openSettings', function(...)
+    if source == 65535 and not (bossContext and bossContext.active()) then openAdminMenu(...) end
+end)
 
-exports('OpenAdminMenu', openAdminMenu)
+exports('OpenAdminMenu', function(...)
+    if bossContext and bossContext.active() then return false end
+    return openAdminMenu(...)
+end)
 
 CreateThread(function()
     for attempt=1,10 do

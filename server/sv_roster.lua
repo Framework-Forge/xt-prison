@@ -5,6 +5,10 @@ pr_lib.callback.register('xt-prison:server:getJailRoster', function(source)
     return utils.generateJailRoster()
 end)
 
+pr_lib.callback.register('xt-prison:server:getPrivateJailRoster', function(source)
+    if utils.canManagePrison(source) then return utils.generateJailRoster() end
+end)
+
 -- Unjails Player via Roster --
 pr_lib.callback.register('xt-prison:server:unjailPlayerByRoster', function(source, targetSource)
     local isCop = utils.canManagePrison(source)

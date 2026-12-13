@@ -13,6 +13,8 @@ end)
 -- Jail Roster --
 pr_lib.addCommand('prisoners', {
     help = locale('commands.prisoners_roster'),
+    ace = 'xt-prison.admin',
+    canAccess = utils.canManagePrison, suggestionAccess = utils.canManagePrison,
     params = {},
     restricted = false
 }, function(source, args, raw)
@@ -34,6 +36,8 @@ end)
 if config.EnableJailCommand then
     pr_lib.addCommand('jail', {
         help = locale('commands.jail'),
+        ace = 'xt-prison.admin',
+        canAccess = utils.canManagePrison, suggestionAccess = utils.canManagePrison,
         params = {},
         restricted = false
     }, function(source, args, _)
@@ -129,6 +133,8 @@ if config.EnableJailCommand then
 
     pr_lib.addCommand('unjail', {
         help = locale('commands.unjail'),
+        ace = 'xt-prison.admin',
+        canAccess = utils.canManagePrison, suggestionAccess = utils.canManagePrison,
         params = {{
             name = 'id',
             type = 'playerId',
